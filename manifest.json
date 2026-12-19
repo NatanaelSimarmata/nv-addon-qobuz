@@ -1,0 +1,54 @@
+{
+  "id": "nv.novarion.addon.qobuz",
+  "name": "Qobuz (akun sendiri)",
+  "version": "1.0.0",
+  "author": "NovarioN",
+  "description": "Hanya langganan berbayar milik pengguna. Kelas audio dari header berkas CDN Qobuz.",
+  "resources": [
+    "search",
+    "stream"
+  ],
+  "allowDownloads": 0,
+  "qualityValues": [
+    "master",
+    "hires",
+    "lossless",
+    "high",
+    "low"
+  ],
+  "qualityLabels": [
+    "Master (DSD / 32-bit / >=352 kHz)",
+    "Hi-Res (24-bit)",
+    "Lossless CD (16-bit/44.1 kHz)",
+    "Lossy tinggi (192-320 kbps)",
+    "Lossy rendah (96-128 kbps)"
+  ],
+  "settings": [
+    {
+      "key": "quality",
+      "default": "master",
+      "options": [
+        {
+          "value": "master",
+          "label": "Master (DSD / 32-bit / >=352 kHz)"
+        },
+        {
+          "value": "hires",
+          "label": "Hi-Res (24-bit)"
+        },
+        {
+          "value": "lossless",
+          "label": "Lossless CD (16-bit/44.1 kHz)"
+        },
+        {
+          "value": "high",
+          "label": "Lossy tinggi (192-320 kbps)"
+        },
+        {
+          "value": "low",
+          "label": "Lossy rendah (96-128 kbps)"
+        }
+      ]
+    }
+  ]
+}
