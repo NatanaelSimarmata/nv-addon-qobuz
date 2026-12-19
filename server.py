@@ -7,6 +7,7 @@
 
 import argparse
 import base64
+import hmac
 import json
 import os
 import re
@@ -24,6 +25,9 @@ import concurrent.futures as _cf
 
 NAME = "Qobuz (akun sendiri)"
 UA = "nv-addon/1.0 (NovarioN)"
+
+# Host header tidak dipercaya mentah: hanya bentuk host/IP + port opsional dipakai.
+HOST_RE = re.compile(r"^[A-Za-z0-9._\-\[\]]{1,100}(?::\d{1,5})?$")
 
 CLS = ["low", "high", "lossless", "hires", "master"]
 CLS_LABEL = {
@@ -78,6 +82,62 @@ def load_cfg(path=None):
 def _cfg_get(k, d=None):
     v = CFG.get(k)
     return d if v is None else v
+
+
+# --------------------------------------------------- tiket akses berkas
+def _ticket_make(secret, tid, minutes=None):
+    """Tiket singkat untuk satu id: token tetap TIDAK pernah masuk URL.
+
+    URL berkas yang dikirim ke NovarioN bisa tercatat di log/perantara, jadi
+    yang ditempel di URL hanya tiket sementara (HMAC), bukan token tetap.
+    """
+    if not secret:
+        return ""
+    exp = int(time.time()) + int(minutes or CFG.get("ticket_minutes", 15)) * 60
+    mac = hmac.new(secret.encode("utf-8"),
+                   ("%s|%d" % (tid, exp)).encode("utf-8"), hashlib.sha256).hexdigest()[:32]
+    return "%d.%s" % (exp, mac)
+
+
+def _ticket_ok(secret, tid, k):
+    if not (secret and k and "." in k):
+        return False
+    exp, _sep, mac = k.partition(".")
+    if not exp.isdigit() or int(exp) < int(time.time()):
+        return False
+    want = hmac.new(secret.encode("utf-8"),
+                    ("%s|%s" % (tid, exp)).encode("utf-8"), hashlib.sha256).hexdigest()[:32]
+    return hmac.compare_digest(mac, want)
+
+
+def _access_qs(eid):
+    """Query akses untuk URL berkas: tiket singkat, bukan token tetap."""
+    tok = (CFG.get("token") or "").strip()
+    if not tok:
+        return ""
+    return "?k=" + urllib.parse.quote(_ticket_make(tok, eid))
+
+
+def _cd_value(name, kind="inline"):
+    """Content-Disposition aman: tanpa CR/LF/kutip liar, + filename* RFC 5987."""
+    base = os.path.basename(str(name or "")) or "audio"
+    safe = re.sub(r"[^A-Za-z0-9._\- ]", "_", base)[:120] or "audio"
+    return "%s; filename=\"%s\"; filename*=UTF-8''%s" % (kind, safe, urllib.parse.quote(base, safe=""))
+
+
+def _cache_put(cache, lock, key, val, ttl=None, maxn=None):
+    """Simpan ke cache dengan TTL + batas jumlah entri (yang terlama dibuang)."""
+    ttl = float(ttl if ttl is not None else CFG.get("cache_ttl_minutes", 30) * 60)
+    maxn = int(maxn if maxn is not None else CFG.get("cache_max", 300))
+    now = time.time()
+    with lock:
+        cache[key] = (now, val)
+        for k in [k for k, v in list(cache.items()) if now - v[0] > ttl]:
+            cache.pop(k, None)
+        if len(cache) > maxn:
+            for k in sorted(cache, key=lambda k: cache[k][0])[:len(cache) - maxn]:
+                cache.pop(k, None)
+    return val
 
 
 # ------------------------------------------------------------------ probe header
@@ -589,9 +649,16 @@ def _ub64(s):
 
 DEFAULTS = {
     "port": 8080,
-    "host": "0.0.0.0",
+    # Bind default 127.0.0.1 (hanya komputer ini). Untuk dipakai HP di jaringan
+    # rumah, ubah jadi "0.0.0.0" di config.json - itu keputusan sadar pengguna.
+    "host": "127.0.0.1",
     "public_base": "",
     "token": "",
+    "allow_query_token": True,
+    "trust_forwarded_host": False,
+    "ticket_minutes": 15,
+    "cache_max": 300,
+    "cache_ttl_minutes": 30,
     "max_tracks": 25,
     "config": "config.json",
     "http_timeout": 12,
@@ -609,13 +676,74 @@ class Handler(BaseHTTPRequestHandler):
         log("http", self.address_string(), fmt % args)
 
     def base(self):
+        """Base URL untuk URL yang dikirim ke NovarioN.
+
+        Host dari header TIDAK dipercaya mentah: hanya bentuk host/IP + port
+        yang sah dipakai. X-Forwarded-Host hanya bila trust_forwarded_host=true
+        (atau public_base diisi).
+        """
         pb = (CFG.get("public_base") or "").strip()
         if pb:
             return pb.rstrip("/")
-        host = self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or ("127.0.0.1:%d" % CFG["port"])
-        if not host.startswith("http"):
-            host = "http://" + host
-        return host.rstrip("/")
+        cand = ""
+        if CFG.get("trust_forwarded_host"):
+            cand = (self.headers.get("X-Forwarded-Host") or "").split(",")[0]
+        if not cand:
+            cand = self.headers.get("Host") or ""
+        cand = cand.strip()
+        if not HOST_RE.match(cand):
+            cand = "127.0.0.1:%d" % int(CFG.get("port", 8080))
+        scheme = "https" if (self.headers.get("X-Forwarded-Proto") or "").strip().lower() == "https" else "http"
+        return "%s://%s" % (scheme, cand.rstrip("/"))
+
+    # --------------------------------------------------------- token & tiket
+    SENS_PREFIX = ("/stream/", "/file/", "/dav/", "/raw/", "/debug/")
+    SENS_EXACT = ("/search", "/health", "/stats", "/rescan", "/reindex", "/selftest",
+                  "/cache", "/qz-selftest", "/qz-verify", "/qz-signcheck",
+                  "/ov-selftest", "/au-selftest")
+
+    def _hdr_token(self):
+        """Token dari header (cara utama): X-Addon-Token atau Authorization: Bearer."""
+        t = (self.headers.get("X-Addon-Token") or "").strip()
+        if t:
+            return t
+        a = (self.headers.get("Authorization") or "").strip()
+        if a.lower().startswith("bearer "):
+            return a[7:].strip()
+        return ""
+
+    def need_token(self, path):
+        """Rute yang menuntut token bila CFG['token'] diisi."""
+        if path.startswith(self.SENS_PREFIX):
+            return True
+        return (path.rstrip("/") or "/") in self.SENS_EXACT
+
+    def tok_ok(self, query=None, allow_ticket=False, tid=None):
+        """True bila token belum diisi, atau cocok (perbandingan waktu tetap).
+
+        Header diutamakan; parameter query hanya untuk kompatibilitas NovarioN
+        (protokol addon hanya bisa menambah parameter query) dan bisa dimatikan
+        lewat allow_query_token=false. Tiket singkat dipakai untuk URL berkas.
+        """
+        want = (CFG.get("token") or "").strip()
+        if not want:
+            return True
+        got = self._hdr_token()
+        if not got and CFG.get("allow_query_token", True):
+            got = ((query or {}).get("token") or "").strip()
+        if got and hmac.compare_digest(got, want):
+            return True
+        if allow_ticket and tid and _ticket_ok(want, tid, (query or {}).get("k")):
+            return True
+        return False
+
+    def _file_id_from_path(self, path):
+        """Id pada URL berkas (/file/, /dav/, /raw/) untuk validasi tiket."""
+        for pre in ("/file/", "/dav/", "/raw/"):
+            if path.startswith(pre):
+                return urllib.parse.unquote(path[len(pre):])
+        return None
+
 
     def send_json(self, obj, code=200, extra=None):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -643,6 +771,12 @@ class Handler(BaseHTTPRequestHandler):
         path = urllib.parse.unquote(u.path)
         query = {k: v[0] for k, v in urllib.parse.parse_qs(u.query, keep_blank_values=True).items()}
         t0 = time.time()
+        # Rute sensitif menuntut token bila CFG["token"] diisi (header diutamakan).
+        # URL berkas boleh memakai tiket singkat (token tetap tidak pernah ke URL).
+        if self.need_token(path):
+            fid = self._file_id_from_path(path)
+            if not self.tok_ok(query, allow_ticket=bool(fid), tid=fid):
+                return self.err(401, "token/tiket salah atau belum diisi")
         try:
             if path in ("/", "/index.html"):
                 self.send_json({"addon": NAME, "manifest": "/manifest.json",
@@ -658,8 +792,6 @@ class Handler(BaseHTTPRequestHandler):
                 st.update(prov_stats() or {})
                 self.send_json(st)
             elif path == "/search":
-                if CFG.get("token") and query.get("token") != CFG["token"]:
-                    return self.err(401, "token salah")
                 q = (query.get("q") or query.get("title") or "").strip()
                 quality = query.get("quality") or "master"
                 if quality not in CLS:
@@ -696,7 +828,7 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             note_err("route %s: %r" % (path, e))
             try:
-                self.err(500, str(e))
+                self.err(500, "kesalahan internal addon; detail ada di log server")
             except Exception:
                 pass
 
@@ -736,7 +868,7 @@ class Handler(BaseHTTPRequestHandler):
         if partial:
             self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
         if download_name:
-            self.send_header("Content-Disposition", 'inline; filename="%s"' % download_name)
+            self.send_header("Content-Disposition", _cd_value(download_name))
         self.end_headers()
         if self.command == "HEAD":
             return
@@ -780,7 +912,7 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             log("relay gagal", str(url)[:120], repr(e))
             try:
-                self.err(502, "relay gagal: %r" % e)
+                self.err(502, "relay gagal; detail ada di log server")
             except Exception:
                 pass
 
@@ -834,10 +966,30 @@ def _qz_md5(s):
 
 
 def _qz_sig(path, params, ts, secret):
+    """Signature Qobuz API 0.2 (diperbaiki di v1.1.0).
+
+    Aturan (dokumentasi API Qobuz + dua implementasi independen yang sejalan,
+    lucida dan go-qobuz):
+
+        md5( path_tanpa_garis_miring
+             + concat(kunci+nilai, urut alfabetis,
+                      TANPA app_id, user_auth_token, request_ts, request_sig)
+             + timestamp + app_secret )
+
+    request_ts/request_sig tidak boleh ikut di-hash, dan harus ditambahkan ke
+    parameter SETELAH hash dihitung (lihat _qz_url/_qz_login). Versi lama
+    menghash path apa adanya, ikut menghash app_id/user_auth_token, dan
+    memasukkan request_ts ke parameter sebelum pemanggilan sehingga timestamp
+    ter-hash dua kali.
+    """
     if not secret:
         return ""
-    concat = "".join((k + str(params[k])) for k in sorted(params))
-    return _qz_md5("%s%s%s%s" % (path, concat, ts, secret))
+    to_hash = path.replace("/", "")
+    for k in sorted(params):
+        if k in ("app_id", "user_auth_token", "request_ts", "request_sig"):
+            continue
+        to_hash += k + str(params[k])
+    return _qz_md5("%s%s%s" % (to_hash, ts, secret))
 
 
 def _qz_url(path, params):
@@ -848,50 +1000,78 @@ def _qz_url(path, params):
         tok = _QZ["token"]
     if tok:
         p["user_auth_token"] = tok
-    ts = int(time.time())
     secret = CFG.get("app_secret") or ""
     if secret and path != "/user/login":
+        ts = int(time.time())
+        # token hash dihitung dari parameter yang benar-benar dikirim, dan
+        # request_ts/request_sig baru ditambahkan setelah hash jadi.
+        sig = _qz_sig(path, p, ts, secret)
         p["request_ts"] = ts
-        p["request_sig"] = _qz_sig(path, p, ts, secret)
+        p["request_sig"] = sig
     return CFG.get("qobuz_api", "https://www.qobuz.com/api.json/0.2").rstrip("/") + path + "?" + urllib.parse.urlencode(p)
 
 
 def _qz_login():
-    """Login pakai akun pengguna sendiri. Token hanya di memori server."""
+    """Login pakai akun pengguna sendiri.
+
+    Kredensial dikirim lewat badan POST (bukan parameter GET), token sesi hanya
+    disimpan di memori server ini. Bila login bertanda tangan ditolak, addon
+    mencoba sekali lagi tanpa tanda tangan (sebagian setup Qobuz menerima itu)
+    dan mencatat cara mana yang berhasil di /qz-signcheck.
+    """
     if not (CFG.get("app_id") and CFG.get("email") and (CFG.get("password") or CFG.get("password_md5"))):
         return None
     with _QZ_LOCK:
         if _QZ["token"] and (time.time() - _QZ["tried"]) < 1800:
             return _QZ["token"]
     pw = CFG.get("password_md5") or _qz_md5(CFG.get("password") or "")
-    params = {"app_id": CFG["app_id"], "username": CFG["email"], "password": pw}
-    ts = int(time.time())
+    base = CFG.get("qobuz_api", "https://www.qobuz.com/api.json/0.2").rstrip("/")
     secret = CFG.get("app_secret") or ""
+    url = base + "/user/login?" + urllib.parse.urlencode({"app_id": CFG["app_id"]})
+    hdr = {"User-Agent": UA, "X-App-Id": CFG["app_id"],
+           "Content-Type": "application/x-www-form-urlencoded"}
+    modes = []
     if secret:
-        params["request_ts"] = ts
-        params["request_sig"] = _qz_sig("/user/login", params, ts, secret)
-    url = CFG.get("qobuz_api", "https://www.qobuz.com/api.json/0.2").rstrip("/") + "/user/login?" + urllib.parse.urlencode(params)
-    try:
-        js = http_json(url, headers={"User-Agent": UA, "X-App-Id": CFG["app_id"]},
-                       timeout=float(CFG.get("qz_timeout", 12.0)))
-    except urllib.error.HTTPError as e:
-        if e.code in (401, 403):
-            note_err("qobuz: kredensial ditolak (HTTP %d) — periksa app_id/email/password" % e.code)
-        else:
-            note_err("qobuz login HTTP %s" % e.code)
-        return None
-    except Exception as e:
-        note_err("qobuz login gagal: %r" % e)
-        return None
+        modes.append(("signed", True))
+    modes.append(("unsigned", False))
+    js = None
+    used = None
+    last = None
+    for name, sign in modes:
+        body = {"username": CFG["email"], "password": pw}
+        if sign:
+            ts = int(time.time())
+            body["request_sig"] = _qz_sig("/user/login", body, ts, secret)
+            body["request_ts"] = ts
+        try:
+            req = urllib.request.Request(url, data=urllib.parse.urlencode(body).encode("utf-8"),
+                                         headers=hdr, method="POST")
+            with urllib.request.urlopen(req, timeout=float(CFG.get("qz_timeout", 12.0))) as r:
+                js = json.loads(r.read().decode("utf-8", "replace"))
+            used = name
+            break
+        except urllib.error.HTTPError as e:
+            last = "HTTP %d (%s)" % (e.code, name)
+            if e.code not in (401, 403):
+                note_err("qobuz: login %s gagal (HTTP %d)" % (name, e.code))
+                break
+            note_err("qobuz: login %s ditolak (HTTP %d)" % (name, e.code))
+        except Exception as e:
+            last = "%s (%s)" % (repr(e), name)
+            note_err("qobuz: login %s gagal: %r" % (name, e))
+            break
+    with _QZ_LOCK:
+        _QZ["tried"] = time.time()
+        _QZ["sign_mode"] = used
+        _QZ["last_error"] = last
     tok = (js or {}).get("user_auth_token")
     with _QZ_LOCK:
         _QZ["token"] = tok
         _QZ["uid"] = (js or {}).get("user_id")
-        _QZ["tried"] = time.time()
     if tok:
-        log("qobuz: login OK, user_id", (js or {}).get("user_id"))
+        log("qobuz: login OK (%s), user_id %s" % (used, (js or {}).get("user_id")))
     else:
-        note_err("qobuz: respons login tanpa user_auth_token")
+        note_err("qobuz: login gagal/ tanpa user_auth_token (%s)" % last)
     return tok
 
 
@@ -911,8 +1091,7 @@ def _qz_verify(url):
     if hit and (time.time() - hit[0]) < 600:
         return hit[1]
     info = verify_remote(url, timeout=float(CFG.get("qz_timeout", 12.0)))
-    with _QZ_LOCK:
-        _QZ_CACHE[key] = (time.time(), info)
+    _cache_put(_QZ_CACHE, _QZ_LOCK, key, info, ttl=float(CFG.get("qz_cache_seconds", 600)))
     return info
 
 
@@ -1087,7 +1266,61 @@ def prov_stream(tid, quality, want, query, base):
             "magic": (info or {}).get("magic"), "format_id": fu.get("format_id")}
 
 
+def qz_sign_vectors():
+    """Vektor uji tanda tangan (dihasilkan Node.js, implementasi terpisah).
+
+    Kalau _qz_sig menyimpang dari aturan API Qobuz, vektor ini gagal.
+    """
+    sec = "TESTSECRET-abc"
+    v = [("/track/getFileUrl", {"track_id": "12345678", "format_id": "27", "intent": "stream"},
+         1700000000, sec, "f802eebcd3ae467291581869cf0406a8"),
+         ("/track/getFileUrl", {"track_id": "12345678", "format_id": "27", "intent": "stream",
+          "app_id": "APPID", "user_auth_token": "TOK"}, 1700000000, sec,
+          "f802eebcd3ae467291581869cf0406a8"),
+         ("/user/login", {"username": "a@b.c", "password": "deadbeef", "extra": "partner"},
+          1700000000, sec, "7fe3b45a3876c6fa8586f74fadedb07f"),
+         ("/track/getFileUrl", {"track_id": "12345678", "format_id": "6", "intent": "stream"},
+          1700000123, "X9", "1fae88313ae109e1e2321289c3c1b631")]
+    rows = []
+    for path, params, ts, secret, want in v:
+        got = _qz_sig(path, params, ts, secret)
+        rows.append({"path": path, "ts": ts, "want": want, "got": got, "ok": got == want})
+    return rows
+
+
 def prov_routes(h, path, query, head):
+    if path == "/qz-signcheck":
+        vec = qz_sign_vectors()
+        sign_ok = all(r["ok"] for r in vec)
+        with _QZ_LOCK:
+            mode = _QZ.get("sign_mode")
+            last = _QZ.get("last_error")
+            has_tok = bool(_QZ.get("token"))
+        live = None
+        if CFG.get("app_secret") and CFG.get("app_id") and has_tok:
+            # uji nyata: tanda tangan dikirim ke Qobuz; balasan membedakan
+            # tanda tangan diterima vs ditolak.
+            try:
+                js = http_json(_qz_url("/track/getFileUrl",
+                                       {"track_id": query.get("id") or "1", "format_id": 5,
+                                        "intent": "stream"}),
+                               headers={"User-Agent": UA, "X-App-Id": CFG.get("app_id") or ""},
+                               timeout=float(CFG.get("qz_timeout", 12.0)))
+                live = {"answered": True, "code": (js or {}).get("code"),
+                        "message": (js or {}).get("message")}
+            except urllib.error.HTTPError as e:
+                live = {"answered": False, "http": e.code}
+            except Exception as e:
+                live = {"answered": False, "error": repr(e)}
+        h.send_json({"addon": NAME, "vector_ok": sign_ok, "vectors": vec,
+                     "live_sign_test": live,
+                     "live_note": None if live else
+                     "Belum diverifikasi dengan app_secret nyata: tanpa app_secret, "
+                     "tanda tangan tidak bisa diuji ke server Qobuz.",
+                     "login": {"mode": mode, "token": has_tok,
+                               "config_has_secret": bool(CFG.get("app_secret")),
+                               "last_error": last}})
+        return True
     if path in ("/selftest", "/qz-selftest"):
         st = {"addon": NAME, "app_id_set": bool(CFG.get("app_id")), "login": bool(_qz_login())}
         if st["login"]:
@@ -1102,12 +1335,13 @@ def prov_routes(h, path, query, head):
                                  "maximum_sampling_rate": i.get("maximum_sampling_rate")}
                                 for i in items[:3]]
             except Exception as e:
-                st["error"] = repr(e)
+                note_err("qobuz selftest: %r" % e)
+                st["error"] = "gagal menghubungi Qobuz; detail ada di log server"
         h.send_json(st)
         return True
     if path == "/qz-verify":
         tid = query.get("id")
-        if not tid:
+        if not tid or len(tid) > 40:
             h.err(400, "butuh ?id=<track_id>")
             return True
         want = query.get("quality") if query.get("quality") in CLS else "hires"
@@ -1146,7 +1380,7 @@ def _lan_ips():
 def _parse_args():
     ap = argparse.ArgumentParser(description="Server addon NovarioN: " + NAME)
     ap.add_argument("--port", type=int, help="port HTTP (default dari config.json)")
-    ap.add_argument("--host", help="alamat bind (default 0.0.0.0)")
+    ap.add_argument("--host", help="alamat bind (default 127.0.0.1; pakai 0.0.0.0 untuk jaringan rumah)")
     ap.add_argument("--config", help="lokasi config.json")
     ap.add_argument("--dir", help="folder kerja addon")
     a, _ = ap.parse_known_args()
@@ -1164,9 +1398,13 @@ def main():
         CFG["host"] = a.host
     load_manifest()
     prov_init()
-    host = CFG.get("host", "0.0.0.0")
+    host = CFG.get("host", "127.0.0.1")
     port = int(CFG.get("port", 8080))
     log("mulai", "%s:%d" % (host, port), "| config:", CFG.get("config_path"))
+    if str(host) in ("127.0.0.1", "localhost"):
+        log('catatan: bind lokal. Untuk dipakai dari HP, set "host": "0.0.0.0" di config.json')
+    if not (CFG.get("token") or "").strip():
+        log("catatan: token kosong - siapa pun di jaringan yang sama bisa memakai addon ini")
     log("tempel di NovarioN (Pengaturan > Sumber):")
     for ip in _lan_ips():
         log("   http://%s:%d/manifest.json" % (ip, port))
